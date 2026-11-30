@@ -50,9 +50,11 @@ docker compose build
 # 自慢の web UI はこちら。 001 → 002 → 003 をまとめて実行して、成果物は output/ に出るよ。
 # フォームの初期値を入れておきたいなら .env を用意してね (無くても動く)。
 cp -n .env.example .env  # -n: 既にある .env は上書きしない
-(sleep 2 && open http://localhost:8000) & docker compose run --rm --service-ports web && open output
+# 最初に git pull --ff-only をフォアグラウンドで実行し、成功したときだけ起動します。
+# (取得位置 state/fetch_positions.json をほかのマシンと共有しているためです。 { ... } で囲まないと pull がバックグラウンドに回ります。)
+git pull --ff-only && { (sleep 2 && open http://localhost:8000) & docker compose run --rm --service-ports web && open output; }
 # もしポートが埋まってたら↓ (bot token を扱うので、必ず 127.0.0.1 にだけ公開してね)
-# (sleep 2 && open http://localhost:8080) & docker compose run --rm -p 127.0.0.1:8080:8000 web && open output
+# git pull --ff-only && { (sleep 2 && open http://localhost:8080) & docker compose run --rm -p 127.0.0.1:8080:8000 web && open output; }
 # NOTE: web UI は bot token を返すので、ホストの 127.0.0.1 にだけ公開し、 Host ヘッダも localhost / 127.0.0.1 以外は拒否します。
 #       別サイト (Origin が自分自身と違う) からの POST も 403 で拒否します。
 
@@ -68,6 +70,43 @@ docker compose run --rm app pipenv run python main_003_parsedjsonl_to_anotherfor
 docker compose run --rm app pipenv run python main_001_discord_to_jsonl.py --help
 docker compose run --rm app pipenv run python main_002_rawjsonl_to_parsedjsonl.py --help
 docker compose run --rm app pipenv run python main_003_parsedjsonl_to_anotherformat.py --help
+```
+
+## 前回の続きから取得する
+
+チャネルとユーザ絞り込み (Akane / Yuu / フィルタなし) の組ごとに、前回どこまで読んだかを `state/fetch_positions.json` に保存し、次回はその続きから取得できます。
+このファイルは Git で管理し、複数のマシンで共有します。
+
+- Web UI では Anki 形式を選び、「前回の続きから」にチェックを入れます。 CLI では 001 に `--since-saved` を付けます。付けなければ従来どおりの動作です。
+- 保存するのは、ユーザ絞り込みで除外したメッセージも含めて「最後に読んだメッセージ ID」です。次回はその ID より後だけを読みます。
+- 保存済みの位置があるときに日付 (`--date-from`) を指定するとエラーになります。位置がまだない初回は、日付があればその日から、なければ全履歴から読みます。
+- `--limit` の意味は従来どおり「読むメッセージ数 (絞り込み前)」です。上限で止まった場合も、次回は読んだところの続きから取得します。
+- 出力は実行ごとに `output/runs/<run ID>/` へ書き出すので、ほかの実行が上書きすることはありません。
+- 取得位置は、 Anki 形式の出力が完成し、取り込んだあとに「確定」したときだけ更新します。確定までは `output/runs/<run ID>/pending-position.json` に仮の位置として残ります。
+- 確定時には、その実行を始めたときの位置と現在の位置が同じか確認します。ほかの実行が先に確定していれば、エラーにして更新しません。
+- 1 件も読まなかった実行を確定しても、取得位置ファイルは書き換えません。
+- 差分取得を始めるときに取得位置ファイルが無ければ、空のファイル (`{}`) を作成して初回として取得します。既存のファイルが壊れているときはエラーにします。
+
+### いつもの流れ
+
+1. `git pull --ff-only` してから Web UI を起動します (上の How to start のコマンド)。
+2. 「前回の続きから」にチェックを入れて実行します。
+3. Web UI を開いたまま別のターミナルで `open output/runs` を実行し、対象のファイルを Anki に取り込みます。取り込む行がないときは次に進みます。
+4. Web UI の「Anki に取り込んだので取得位置を確定する」ボタンを押します。
+5. `state/fetch_positions.json` を手動で commit して push します。
+
+一度に実行するマシンは 1 台だけにしてください。 push が拒否された場合は、リモート側の更新と各実行の取り込み結果を確認してから取得位置を調整してください。
+
+### CLI で実行する場合
+
+```bash
+# 001: run ID を省略すると自動で決まり、ログに出ます。
+docker compose run --rm -e DISCORD_BOT_TOKEN app pipenv run python main_001_discord_to_jsonl.py --discord-channel-id <チャネル ID> --discord-user-id <ユーザ ID> --since-saved
+# 002 / 003: 入出力を run ごとのディレクトリにします。
+docker compose run --rm app pipenv run python main_002_rawjsonl_to_parsedjsonl.py --input output/runs/<run ID>/main_001_discord_to_jsonl.jsonl --output runs/<run ID>/main_002_rawjsonl_to_parsedjsonl.jsonl
+docker compose run --rm app pipenv run python main_003_parsedjsonl_to_anotherformat.py --run-id <run ID>
+# Anki に取り込んだあとで確定します。
+docker compose run --rm app pipenv run python main_004_confirm_fetch_position.py --run-id <run ID>
 ```
 
 ## 依存の追加・更新

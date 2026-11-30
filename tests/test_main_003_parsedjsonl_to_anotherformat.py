@@ -6,6 +6,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+import fetch_positions
 from main_003_parsedjsonl_to_anotherformat import main
 
 
@@ -43,6 +44,22 @@ class Main003MainTests(unittest.TestCase):
 
         self.assertEqual(list(outputs), ["cards.html"])
         self.assertIn("<summary>foo</summary>", outputs["cards.html"])
+
+    def test_publishes_run_bound_anki_output_only_after_conversion_succeeds(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir, contextlib.chdir(temp_dir):
+            run_dir = fetch_positions.RUNS_DIR / "r1"
+            run_dir.mkdir(parents=True)
+            input_path = run_dir / fetch_positions.PARSED_OUTPUT_NAME
+            output_path = run_dir / fetch_positions.ANKI_OUTPUT_NAME
+            with mock.patch("sys.argv", ["main_003", "--run-id", "r1"]):
+                input_path.write_text("{", encoding="utf-8")
+                with self.assertRaises(json.JSONDecodeError):
+                    main()
+                self.assertFalse(output_path.exists())
+
+                input_path.write_text("[]\n", encoding="utf-8")
+                self.assertEqual(main(), 0)
+                self.assertTrue(output_path.read_text(encoding="utf-8").startswith("#separator:tab"))
 
 
 if __name__ == "__main__":

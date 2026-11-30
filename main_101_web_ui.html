@@ -48,7 +48,7 @@
     #log:empty {
       display: none;
     }
-    #finish-button {
+    #confirm-button, #finish-button {
       margin-top: 1.5rem;
       width: 100%;
     }
@@ -80,6 +80,9 @@
       <option value="fancyhtml">fancyhtml</option>
     </select>
 
+    <label for="since-saved">前回の続きから</label>
+    <input id="since-saved" name="since_saved" type="checkbox">
+
     <label for="dry-run">dry run</label>
     <input id="dry-run" name="dry_run" type="checkbox">
 
@@ -89,6 +92,9 @@
   </form>
 
   <pre id="log"></pre>
+
+  <!-- 「前回の続きから」の実行が成功したときだけ表示します。 Anki に取り込んでから押してもらいます。 -->
+  <button id="confirm-button" type="button" hidden>Anki に取り込んだので取得位置を確定する</button>
 
   <button id="finish-button" type="button" hidden>output フォルダに入ってるよ！じゃあ良い一日を！</button>
 
@@ -116,6 +122,36 @@
     const runButton = form.querySelector("button[type=submit]");
     const logArea = document.getElementById("log");
     const finishButton = document.getElementById("finish-button");
+    const confirmButton = document.getElementById("confirm-button");
+    const sinceSavedCheckbox = document.getElementById("since-saved");
+    // 確定ボタンが対象にする実行です。成功した「前回の続きから」の実行のときだけ値が入ります。
+    let confirmRunId = null;
+
+    // 確定ボタン。押すとその実行の取得位置を確定します。
+    confirmButton.addEventListener("click", async () => {
+      confirmButton.disabled = true;
+      runButton.disabled = true;
+      try {
+        const response = await fetch("/api/confirm", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ run_id: confirmRunId }),
+        });
+        const body = await response.json();
+        if (!response.ok) {
+          throw new Error(body.detail ?? `HTTP ${response.status}`);
+        }
+        appendLog(body.position === null
+          ? "1 件も読まなかったので、取得位置は変わりません。"
+          : `取得位置を ${body.position} に確定しました。 state/fetch_positions.json を commit / push してください。`);
+        confirmButton.hidden = true;
+      } catch (error) {
+        appendLog(`確定できませんでした: ${error.message}`);
+      } finally {
+        confirmButton.disabled = false;
+        runButton.disabled = false;
+      }
+    });
 
     // 完了ボタン。押すとサーバーを止めて、お別れ画面に切り替えます。
     finishButton.addEventListener("click", async () => {
@@ -152,6 +188,12 @@
         appendLog(`✓ ${event.script} が終わったよ`);
       } else if (event.type === "done") {
         appendLog("🎉 全部終わったよ！");
+        if (event.run_id) {
+          confirmRunId = event.run_id;
+          appendLog(`出力: output/runs/${event.run_id}/ (Anki に取り込んだら、下のボタンで確定してください)`);
+          confirmButton.disabled = false;
+          confirmButton.hidden = false;
+        }
         source.close();
         finishRun();
         finishButton.hidden = false;
@@ -171,10 +213,13 @@
         payload[key] = value === "" ? null : value;
       }
       payload.dry_run = dryRunCheckbox.checked;
+      payload.since_saved = sinceSavedCheckbox.checked;
 
       runButton.disabled = true;
       logArea.textContent = "";
       finishButton.hidden = true;
+      confirmButton.hidden = true;
+      confirmRunId = null;
 
       const response = await fetch("/api/run", {
         method: "POST",

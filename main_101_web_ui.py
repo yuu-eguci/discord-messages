@@ -20,6 +20,9 @@ from fastapi.middleware.trustedhost import TrustedHostMiddleware
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel, model_validator
 
+import fetch_positions
+from fetch_positions import FetchPositionError
+
 logger = logging.getLogger(__name__)
 
 INDEX_HTML_PATH = Path(__file__).parent / "main_101_web_ui.html"
@@ -30,8 +33,10 @@ SCRIPT_002 = "main_002_rawjsonl_to_parsedjsonl.py"
 SCRIPT_003 = "main_003_parsedjsonl_to_anotherformat.py"
 
 # 各スクリプトのデフォルト出力先。次のスクリプトの --input への橋渡しに使います。
-OUTPUT_001 = "output/main_001_discord_to_jsonl.jsonl"
-OUTPUT_002 = "output/main_002_rawjsonl_to_parsedjsonl.jsonl"
+OUTPUT_001_NAME = "main_001_discord_to_jsonl.jsonl"
+OUTPUT_002_NAME = fetch_positions.PARSED_OUTPUT_NAME
+OUTPUT_001 = f"output/{OUTPUT_001_NAME}"
+OUTPUT_002 = f"output/{OUTPUT_002_NAME}"
 
 # NOTE: FastAPI の読み方は……
 #       @app.get とか @app.post がルーティング定義なので、そこを見ていく。
@@ -107,6 +112,7 @@ class RunRequest(BaseModel):
     limit: int | None = None
     format: Literal["anki", "fancyhtml"] = "anki"
     dry_run: bool = False
+    since_saved: bool = False
 
     @model_validator(mode="after")
     def _require_discord_args_unless_dry_run(self) -> Self:
@@ -120,6 +126,8 @@ class RunRequest(BaseModel):
         """
         if self.dry_run:
             return self
+        if self.since_saved and self.format != "anki":
+            raise ValueError("「前回の続きから」を使う場合は Anki 形式を選んでください。")
         required = ("discord_bot_token", "discord_channel_id")
         missing = [name for name in required if getattr(self, name) in (None, "")]
         if missing:
@@ -153,7 +161,7 @@ async def run(request: RunRequest) -> dict[str, bool]:
     queue: asyncio.Queue = asyncio.Queue()
 
     # 上でおさらいしたスケジュールされてイベントループで順番が来たとき (関数の return 後) 実行されるやつ。
-    task = asyncio.create_task(_run_job(request, queue))
+    task = asyncio.create_task(_run_job(request, queue, _new_run_id_for(request)))
 
     _current_job = Job(queue=queue, task=task)
 
@@ -178,20 +186,30 @@ class Job:
 _current_job: Job | None = None
 
 
-async def _run_job(request: RunRequest, queue: asyncio.Queue) -> None:
+def _new_run_id_for(request: RunRequest) -> str | None:
+    """
+    「前回の続きから」の本実行だけ run ID を決めます。 dry run は取得位置に触れないので None です。
+    """
+    if request.since_saved and not request.dry_run:
+        return fetch_positions.new_run_id()
+    return None
+
+
+async def _run_job(request: RunRequest, queue: asyncio.Queue, run_id: str | None = None) -> None:
     """
     ジョブ全体を実行して、最後に done か error のイベントを積みます。
+    done の run_id があるときだけ、画面に確定ボタンを出します。 (失敗した実行は error になるので確定できません。)
     """
     try:
         if request.dry_run:
             await _run_dry(queue)
         else:
-            await _run_real(request, queue)
+            await _run_real(request, queue, run_id)
     except Exception as exception:
         logger.exception("ジョブが失敗した。")
         await queue.put({"type": "error", "message": str(exception)})
     else:
-        await queue.put({"type": "done"})
+        await queue.put({"type": "done", "run_id": run_id})
 
 
 async def _run_dry(queue: asyncio.Queue) -> None:
@@ -214,12 +232,12 @@ async def _run_dry(queue: asyncio.Queue) -> None:
         await queue.put({"type": "step_end", "step": step, "script": script})
 
 
-async def _run_real(request: RunRequest, queue: asyncio.Queue) -> None:
+async def _run_real(request: RunRequest, queue: asyncio.Queue, run_id: str | None = None) -> None:
     """
     script 001 → 002 → 003 を順番に subprocess で実行します。
     """
     env = _build_env(request)
-    for step, (script, command) in enumerate(_build_commands(request), start=1):
+    for step, (script, command) in enumerate(_build_commands(request, run_id), start=1):
         await _run_script(queue, step, script, command, env)
 
 
@@ -230,9 +248,10 @@ def _build_env(request: RunRequest) -> dict[str, str]:
     return {**os.environ, "DISCORD_BOT_TOKEN": str(request.discord_bot_token)}
 
 
-def _build_commands(request: RunRequest) -> list[tuple[str, list[str]]]:
+def _build_commands(request: RunRequest, run_id: str | None = None) -> list[tuple[str, list[str]]]:
     """
     001 → 002 → 003 のコマンドを組み立てます。各スクリプトのデフォルト出力先を次の --input に橋渡しします。
+    run_id があるときは、ほかの実行に上書きされないように、すべての出力を output/runs/<run ID>/ に書きます。
     """
     command_001 = [
         sys.executable,
@@ -247,8 +266,24 @@ def _build_commands(request: RunRequest) -> list[tuple[str, list[str]]]:
     if request.limit is not None:
         command_001 += ["--limit", str(request.limit)]
 
-    command_002 = [sys.executable, SCRIPT_002, "--input", OUTPUT_001]
-    command_003 = [sys.executable, SCRIPT_003, "--input", OUTPUT_002, "--format", request.format]
+    if run_id is None:
+        command_002 = [sys.executable, SCRIPT_002, "--input", OUTPUT_001]
+        command_003 = [sys.executable, SCRIPT_003, "--input", OUTPUT_002, "--format", request.format]
+        return [(SCRIPT_001, command_001), (SCRIPT_002, command_002), (SCRIPT_003, command_003)]
+
+    command_001 += ["--since-saved", "--run-id", run_id]
+    # 001 / 002 / 003 の --output は output/ からの相対パスです。
+    run_dir = fetch_positions.RUNS_DIR / run_id
+    relative_run_dir = run_dir.relative_to("output")
+    command_002 = [
+        sys.executable,
+        SCRIPT_002,
+        "--input",
+        str(run_dir / OUTPUT_001_NAME),
+        "--output",
+        str(relative_run_dir / OUTPUT_002_NAME),
+    ]
+    command_003 = [sys.executable, SCRIPT_003, "--run-id", run_id]
 
     return [(SCRIPT_001, command_001), (SCRIPT_002, command_002), (SCRIPT_003, command_003)]
 
@@ -297,6 +332,24 @@ async def events() -> StreamingResponse:
                 return
 
     return StreamingResponse(stream(), media_type="text/event-stream")
+
+
+class ConfirmRequest(BaseModel):
+    run_id: str
+
+
+@app.post("/api/confirm")
+async def confirm(request: ConfirmRequest) -> dict[str, str | None]:
+    """
+    POST /api/confirm
+    Anki に取り込んだあとで、その実行の取得位置を確定します。 CLI の main_004_confirm_fetch_position.py と同じ処理です。
+    """
+    try:
+        # ほかのプロセスがロックを持っていると待つので、イベントループを止めないように別スレッドで実行します。
+        position = await asyncio.to_thread(fetch_positions.confirm_run_id, request.run_id)
+    except FetchPositionError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    return {"position": position}
 
 
 @app.post("/api/shutdown")

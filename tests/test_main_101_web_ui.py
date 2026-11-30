@@ -1,4 +1,5 @@
 import asyncio
+import contextlib
 import sys
 import unittest
 from unittest import mock
@@ -6,6 +7,7 @@ from unittest import mock
 from fastapi.testclient import TestClient
 
 import main_101_web_ui
+from fetch_positions import FetchPositionError
 
 
 class TrustedHostTests(unittest.TestCase):
@@ -95,6 +97,95 @@ class BuildCommandsTests(unittest.TestCase):
             ],
         )
         self.assertEqual(commands[2][1][-2:], ["--format", "fancyhtml"])
+        self.assertNotIn("--since-saved", commands[0][1])
+
+    def test_since_saved_uses_run_bound_paths(self) -> None:
+        request = main_101_web_ui.RunRequest(
+            discord_bot_token="t", discord_channel_id=1, discord_user_id=2, since_saved=True
+        )
+
+        commands = [command[1:] for _, command in main_101_web_ui._build_commands(request, run_id="r1")]
+
+        self.assertEqual(
+            commands,
+            [
+                [
+                    main_101_web_ui.SCRIPT_001,
+                    "--discord-channel-id",
+                    "1",
+                    "--discord-user-id",
+                    "2",
+                    "--since-saved",
+                    "--run-id",
+                    "r1",
+                ],
+                [
+                    main_101_web_ui.SCRIPT_002,
+                    "--input",
+                    "output/runs/r1/main_001_discord_to_jsonl.jsonl",
+                    "--output",
+                    "runs/r1/main_002_rawjsonl_to_parsedjsonl.jsonl",
+                ],
+                [
+                    main_101_web_ui.SCRIPT_003,
+                    "--run-id",
+                    "r1",
+                ],
+            ],
+        )
+
+    def test_run_id_only_for_real_since_saved_runs(self) -> None:
+        def request(**kwargs: object) -> main_101_web_ui.RunRequest:
+            return main_101_web_ui.RunRequest(discord_bot_token="t", discord_channel_id=1, **kwargs)
+
+        self.assertIsNone(main_101_web_ui._new_run_id_for(request()))
+        self.assertIsNone(main_101_web_ui._new_run_id_for(request(since_saved=True, dry_run=True)))
+        self.assertIsNotNone(main_101_web_ui._new_run_id_for(request(since_saved=True)))
+
+
+class RunJobTests(unittest.IsolatedAsyncioTestCase):
+    async def _events(self, run_id: str | None, *, fail: bool) -> list[dict[str, object]]:
+        queue: asyncio.Queue = asyncio.Queue()
+        request = main_101_web_ui.RunRequest(discord_bot_token="t", discord_channel_id=1, since_saved=True)
+        run_real = mock.AsyncMock(side_effect=RuntimeError("boom") if fail else None)
+        # 失敗時の logger.exception はテスト出力に流さず、出たことだけ確認します。
+        logs = self.assertLogs(main_101_web_ui.logger, "ERROR") if fail else contextlib.nullcontext()
+        with mock.patch.object(main_101_web_ui, "_run_real", run_real), logs:
+            await main_101_web_ui._run_job(request, queue, run_id)
+        return [queue.get_nowait() for _ in range(queue.qsize())]
+
+    async def test_done_event_offers_confirmation_only_for_successful_run(self) -> None:
+        self.assertEqual(await self._events("r1", fail=False), [{"type": "done", "run_id": "r1"}])
+        self.assertEqual(await self._events(None, fail=False), [{"type": "done", "run_id": None}])
+        self.assertEqual(await self._events("r1", fail=True), [{"type": "error", "message": "boom"}])
+
+
+class ConfirmEndpointTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.client = TestClient(main_101_web_ui.app, base_url="http://localhost:8000")
+
+    def test_confirms_given_run(self) -> None:
+        with mock.patch.object(main_101_web_ui.fetch_positions, "confirm_run_id", return_value="30") as confirm:
+            response = self.client.post("/api/confirm", json={"run_id": "r1"})
+
+        confirm.assert_called_once_with("r1")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json(), {"position": "30"})
+
+    def test_reports_rejected_confirmation(self) -> None:
+        error = FetchPositionError("先に確定された")
+        with mock.patch.object(main_101_web_ui.fetch_positions, "confirm_run_id", side_effect=error):
+            response = self.client.post("/api/confirm", json={"run_id": "r1"})
+
+        self.assertEqual(response.status_code, 409)
+        self.assertEqual(response.json(), {"detail": "先に確定された"})
+
+    def test_rejects_cross_origin_confirmation(self) -> None:
+        with mock.patch.object(main_101_web_ui.fetch_positions, "confirm_run_id") as confirm:
+            response = self.client.post("/api/confirm", json={"run_id": "r1"}, headers={"Origin": "http://evil.example"})
+
+        self.assertEqual(response.status_code, 403)
+        confirm.assert_not_called()
 
 
 class RunScriptTests(unittest.IsolatedAsyncioTestCase):
