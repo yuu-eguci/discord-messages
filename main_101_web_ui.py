@@ -198,18 +198,23 @@ def _new_run_id_for(request: RunRequest) -> str | None:
 async def _run_job(request: RunRequest, queue: asyncio.Queue, run_id: str | None = None) -> None:
     """
     ジョブ全体を実行して、最後に done か error のイベントを積みます。
-    done の run_id があるときだけ、画面に確定ボタンを出します。 (失敗した実行は error になるので確定できません。)
+    done の run_id があるときだけ、画面にダウンロードと確定のボタンを出します。 (失敗した実行は error になります。)
     """
     try:
         if request.dry_run:
             await _run_dry(queue)
         else:
             await _run_real(request, queue, run_id)
+        done: dict[str, object] = {"type": "done", "run_id": run_id}
+        if run_id is not None:
+            # 「ダウンロード」と「確定」のボタンを別々に出し分けるため、行数と取得位置が進むかを分けて渡します。
+            summary = await asyncio.to_thread(fetch_positions.summarize_run, fetch_positions.RUNS_DIR / run_id)
+            done |= {"anki_rows": summary.anki_rows, "advances": summary.advances}
     except Exception as exception:
         logger.exception("ジョブが失敗した。")
         await queue.put({"type": "error", "message": str(exception)})
     else:
-        await queue.put({"type": "done", "run_id": run_id})
+        await queue.put(done)
 
 
 async def _run_dry(queue: asyncio.Queue) -> None:
@@ -334,6 +339,28 @@ async def events() -> StreamingResponse:
                 return
 
     return StreamingResponse(stream(), media_type="text/event-stream")
+
+
+@app.get("/api/runs/{run_id}/anki")
+async def download_anki(run_id: str) -> FileResponse:
+    """
+    GET /api/runs/{run_id}/anki
+    その実行の Anki 用ファイルだけをダウンロードさせます。
+    run ID を検証し、ファイル名は固定なので、ほかのファイルは返しません。
+    """
+    try:
+        run_dir = fetch_positions.RUNS_DIR / fetch_positions.validate_run_id(run_id)
+    except FetchPositionError as error:
+        raise HTTPException(status_code=404, detail="その実行の Anki 用ファイルはありません。") from error
+    path = run_dir / fetch_positions.ANKI_OUTPUT_NAME
+    if run_dir.is_symlink() or path.is_symlink() or not path.is_file():
+        raise HTTPException(status_code=404, detail="その実行の Anki 用ファイルはありません。")
+    return FileResponse(
+        path,
+        media_type="text/plain; charset=utf-8",
+        filename=f"discord-anki-{run_id}.txt",
+        headers={"Cache-Control": "no-store", "Cross-Origin-Resource-Policy": "same-origin"},
+    )
 
 
 class ConfirmRequest(BaseModel):

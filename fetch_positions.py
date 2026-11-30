@@ -16,6 +16,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from itertools import dropwhile
 from pathlib import Path
 
 STATE_PATH = Path("state/fetch_positions.json")
@@ -28,12 +29,25 @@ ANKI_OUTPUT_NAME = "main_003_parsedjsonl_to_anotherformat_anki.txt"
 _KEY_PATTERN = re.compile(r"\d+:(\d+|all)")
 _ID_PATTERN = re.compile(r"\d+")
 _RUN_ID_PATTERN = re.compile(r"[A-Za-z0-9_-]{1,64}")
+# Anki のファイルヘッダ ("#separator:tab" など) です。 "#" で始まる見出しの行と区別するために使います。
+_ANKI_HEADER_PATTERN = re.compile(r"#[a-z]+:[^\t\n]*\n?")
 
 
 class FetchPositionError(Exception):
     """
     取得位置を安全に扱えないときのエラーです。全履歴からの読み直しや誤った確定を避けるため、処理を止めます。
     """
+
+
+@dataclass(frozen=True)
+class RunSummary:
+    """
+    Web UI が実行後に出すボタンを決めるための要約です。
+    anki_rows は取り込む行の数、 advances は確定すると取得位置が進むかどうかです。
+    """
+
+    anki_rows: int
+    advances: bool
 
 
 @dataclass(frozen=True)
@@ -138,6 +152,20 @@ def _load_pending(run_dir: Path) -> dict[str, str | None]:
     if not valid:
         raise FetchPositionError(f"仮の取得位置の形式が正しくありません: {pending_path}")
     return pending
+
+
+def summarize_run(run_dir: Path) -> RunSummary:
+    """
+    実行の Anki 用出力の行数と、確定すると取得位置が進むかを返します。どちらかが読めなければエラーにします。
+    """
+    pending = _load_pending(run_dir)
+    try:
+        with (run_dir / ANKI_OUTPUT_NAME).open(encoding="utf-8") as output:
+            data_rows = dropwhile(_ANKI_HEADER_PATTERN.fullmatch, output)
+            rows = sum(1 for line in data_rows if line.rstrip("\n"))
+    except OSError as error:
+        raise FetchPositionError(f"Anki 用の出力を読めません: {run_dir}: {error}") from error
+    return RunSummary(anki_rows=rows, advances=pending["scanned"] is not None)
 
 
 @contextmanager

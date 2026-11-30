@@ -13,6 +13,7 @@ from fetch_positions import (
     new_run_id,
     position_key,
     save_positions,
+    summarize_run,
     validate_run_id,
     write_pending,
 )
@@ -84,6 +85,33 @@ class LoadPositionsTests(FetchPositionsTestCase):
 
                 with self.assertRaises(FetchPositionError):
                     load_positions(self.state_path)
+
+
+class SummarizeRunTests(FetchPositionsTestCase):
+    def test_counts_anki_rows_separately_from_position_advance(self) -> None:
+        cases = {
+            "rows and advance": (
+                "#separator:tab\n#html:true\n#title:b\ta\tdiscord\nb\tc\u2028d\tdiscord\n",
+                30,
+                (2, True),
+            ),
+            "rows without advance": ("#separator:tab\n#html:true\na\tb\tdiscord\n", None, (1, False)),
+            "advance without rows": ("#separator:tab\n#html:true\n", 30, (0, True)),
+            "neither": ("#separator:tab\n#html:true\n", None, (0, False)),
+        }
+        for name, (anki_text, scanned, expected) in cases.items():
+            with self.subTest(name=name):
+                run_dir = self._run_dir(name.replace(" ", "-"))
+                (run_dir / fetch_positions.ANKI_OUTPUT_NAME).write_text(anki_text, encoding="utf-8")
+                write_pending(run_dir, key="1:2", base=None, scanned=scanned)
+
+                summary = summarize_run(run_dir)
+
+                self.assertEqual((summary.anki_rows, summary.advances), expected)
+
+    def test_rejects_run_without_pending_position(self) -> None:
+        with self.assertRaises(FetchPositionError):
+            summarize_run(self._run_dir())
 
 
 class ConfirmRunTests(FetchPositionsTestCase):

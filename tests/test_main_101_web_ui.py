@@ -1,7 +1,9 @@
 import asyncio
 import contextlib
 import sys
+import tempfile
 import unittest
+from pathlib import Path
 from unittest import mock
 
 from fastapi.testclient import TestClient
@@ -157,16 +159,66 @@ class RunJobTests(unittest.IsolatedAsyncioTestCase):
         queue: asyncio.Queue = asyncio.Queue()
         request = main_101_web_ui.RunRequest(discord_bot_token="t", discord_channel_id=1, since_saved=True)
         run_real = mock.AsyncMock(side_effect=RuntimeError("boom") if fail else None)
+        summary = main_101_web_ui.fetch_positions.RunSummary(anki_rows=3, advances=False)
         # 失敗時の logger.exception はテスト出力に流さず、出たことだけ確認します。
         logs = self.assertLogs(main_101_web_ui.logger, "ERROR") if fail else contextlib.nullcontext()
-        with mock.patch.object(main_101_web_ui, "_run_real", run_real), logs:
+        with (
+            mock.patch.object(main_101_web_ui, "_run_real", run_real),
+            mock.patch.object(main_101_web_ui.fetch_positions, "summarize_run", return_value=summary) as summarize,
+            logs,
+        ):
             await main_101_web_ui._run_job(request, queue, run_id)
+        if run_id is not None and not fail:
+            summarize.assert_called_once_with(main_101_web_ui.fetch_positions.RUNS_DIR / run_id)
         return [queue.get_nowait() for _ in range(queue.qsize())]
 
-    async def test_done_event_offers_confirmation_only_for_successful_run(self) -> None:
-        self.assertEqual(await self._events("r1", fail=False), [{"type": "done", "run_id": "r1"}])
+    async def test_done_event_reports_rows_and_advance_only_for_successful_tracked_run(self) -> None:
+        self.assertEqual(
+            await self._events("r1", fail=False),
+            [{"type": "done", "run_id": "r1", "anki_rows": 3, "advances": False}],
+        )
         self.assertEqual(await self._events(None, fail=False), [{"type": "done", "run_id": None}])
         self.assertEqual(await self._events("r1", fail=True), [{"type": "error", "message": "boom"}])
+
+
+class DownloadEndpointTests(unittest.TestCase):
+    def setUp(self) -> None:
+        temp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(temp_dir.cleanup)
+        self.runs_dir = Path(temp_dir.name) / "runs"
+        (self.runs_dir / "r1").mkdir(parents=True)
+        (self.runs_dir / "r1" / main_101_web_ui.fetch_positions.ANKI_OUTPUT_NAME).write_text("a\tb\tdiscord\n")
+        (self.runs_dir / "r1" / main_101_web_ui.fetch_positions.PENDING_NAME).write_text("{}")
+        patcher = mock.patch.object(main_101_web_ui.fetch_positions, "RUNS_DIR", self.runs_dir)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.client = TestClient(main_101_web_ui.app, base_url="http://localhost:8000")
+
+    def test_downloads_only_anki_file_of_given_run(self) -> None:
+        response = self.client.get("/api/runs/r1/anki")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.text, "a\tb\tdiscord\n")
+        self.assertIn('filename="discord-anki-r1.txt"', response.headers["content-disposition"])
+
+    def test_rejects_unknown_or_unsafe_run_and_other_files(self) -> None:
+        for path in (
+            "/api/runs/r2/anki",
+            "/api/runs/r.1/anki",
+            "/api/runs/..%2Fr1/anki",
+            f"/api/runs/r1/{main_101_web_ui.fetch_positions.PENDING_NAME}",
+        ):
+            with self.subTest(path=path):
+                self.assertEqual(self.client.get(path).status_code, 404)
+
+    def test_rejects_symlinked_anki_file(self) -> None:
+        run_dir = self.runs_dir / "linked"
+        run_dir.mkdir()
+        (run_dir / main_101_web_ui.fetch_positions.ANKI_OUTPUT_NAME).symlink_to(
+            self.runs_dir / "r1" / main_101_web_ui.fetch_positions.PENDING_NAME
+        )
+
+        self.assertEqual(self.client.get("/api/runs/linked/anki").status_code, 404)
 
 
 class ConfirmEndpointTests(unittest.TestCase):
