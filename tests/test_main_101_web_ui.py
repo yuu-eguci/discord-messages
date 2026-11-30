@@ -134,13 +134,22 @@ class BuildCommandsTests(unittest.TestCase):
             ],
         )
 
-    def test_run_id_only_for_real_since_saved_runs(self) -> None:
+    def test_run_id_for_real_anki_runs_even_without_checkbox(self) -> None:
         def request(**kwargs: object) -> main_101_web_ui.RunRequest:
             return main_101_web_ui.RunRequest(discord_bot_token="t", discord_channel_id=1, **kwargs)
 
-        self.assertIsNone(main_101_web_ui._new_run_id_for(request()))
+        self.assertIsNotNone(main_101_web_ui._new_run_id_for(request()))
+        self.assertIsNone(main_101_web_ui._new_run_id_for(request(format="fancyhtml")))
         self.assertIsNone(main_101_web_ui._new_run_id_for(request(since_saved=True, dry_run=True)))
         self.assertIsNotNone(main_101_web_ui._new_run_id_for(request(since_saved=True)))
+
+    def test_unchecked_anki_run_records_position_without_resuming(self) -> None:
+        request = main_101_web_ui.RunRequest(discord_bot_token="t", discord_channel_id=1, date_from="2026-01-02")
+
+        commands = main_101_web_ui._build_commands(request, run_id="r1")
+
+        self.assertNotIn("--since-saved", commands[0][1])
+        self.assertEqual(commands[0][1][-4:], ["--date-from", "2026-01-02", "--run-id", "r1"])
 
 
 class RunJobTests(unittest.IsolatedAsyncioTestCase):

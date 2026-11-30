@@ -93,7 +93,7 @@
 
   <pre id="log"></pre>
 
-  <!-- 「前回の続きから」の実行が成功したときだけ表示します。 Anki に取り込んでから押してもらいます。 -->
+  <!-- Anki 形式の出力が成功したときだけ表示します。 -->
   <button id="confirm-button" type="button" hidden>Anki に取り込んだので取得位置を確定する</button>
 
   <button id="finish-button" type="button" hidden>output フォルダに入ってるよ！じゃあ良い一日を！</button>
@@ -124,7 +124,7 @@
     const finishButton = document.getElementById("finish-button");
     const confirmButton = document.getElementById("confirm-button");
     const sinceSavedCheckbox = document.getElementById("since-saved");
-    // 確定ボタンが対象にする実行です。成功した「前回の続きから」の実行のときだけ値が入ります。
+    // 確定ボタンが対象にする実行です。Anki 形式の出力が成功したときだけ値が入ります。
     let confirmRunId = null;
 
     // 確定ボタン。押すとその実行の取得位置を確定します。
@@ -142,7 +142,7 @@
           throw new Error(body.detail ?? `HTTP ${response.status}`);
         }
         appendLog(body.position === null
-          ? "1 件も読まなかったので、取得位置は変わりません。"
+          ? "取得位置は変わりません。"
           : `取得位置を ${body.position} に確定しました。 state/fetch_positions.json を commit / push してください。`);
         confirmButton.hidden = true;
       } catch (error) {

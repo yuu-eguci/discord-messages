@@ -10,7 +10,7 @@ logger = logging.getLogger(__name__)
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Anki に取り込んだあとで、 001 --since-saved の実行の取得位置を確定します。",
+        description="Anki に取り込んだあとで、その実行の取得位置を確定します。",
     )
     parser.add_argument(
         "--run-id",
@@ -29,7 +29,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         logger.error("%s", error)
         return 1
     if position is None:
-        logger.info("1 件も読まなかった実行なので、取得位置は変わりません。")
+        logger.info("取得位置は変わりません。")
     else:
         logger.info(
             "取得位置を %s に確定しました。 %s を commit / push してください。", position, fetch_positions.STATE_PATH

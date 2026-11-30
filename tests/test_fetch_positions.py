@@ -87,6 +87,14 @@ class LoadPositionsTests(FetchPositionsTestCase):
 
 
 class ConfirmRunTests(FetchPositionsTestCase):
+    def test_does_not_move_saved_position_back_after_exporting_older_messages(self) -> None:
+        save_positions(self.state_path, {"1:2": "30"})
+        run_dir = self._run_dir()
+        write_pending(run_dir, key="1:2", base="30", scanned=20)
+
+        self.assertIsNone(self._confirm(run_dir))
+        self.assertEqual(load_positions(self.state_path), {"1:2": "30"})
+
     def test_rejects_pending_position_before_anki_export_is_complete(self) -> None:
         run_dir = self._run_dir()
         write_pending(run_dir, key="1:2", base=None, scanned=30)

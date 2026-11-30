@@ -188,9 +188,9 @@ _current_job: Job | None = None
 
 def _new_run_id_for(request: RunRequest) -> str | None:
     """
-    「前回の続きから」の本実行だけ run ID を決めます。 dry run は取得位置に触れないので None です。
+    Anki 形式の本実行だけ run ID を決めます。
     """
-    if request.since_saved and not request.dry_run:
+    if request.format == "anki" and not request.dry_run:
         return fetch_positions.new_run_id()
     return None
 
@@ -271,7 +271,9 @@ def _build_commands(request: RunRequest, run_id: str | None = None) -> list[tupl
         command_003 = [sys.executable, SCRIPT_003, "--input", OUTPUT_002, "--format", request.format]
         return [(SCRIPT_001, command_001), (SCRIPT_002, command_002), (SCRIPT_003, command_003)]
 
-    command_001 += ["--since-saved", "--run-id", run_id]
+    if request.since_saved:
+        command_001.append("--since-saved")
+    command_001 += ["--run-id", run_id]
     # 001 / 002 / 003 の --output は output/ からの相対パスです。
     run_dir = fetch_positions.RUNS_DIR / run_id
     relative_run_dir = run_dir.relative_to("output")

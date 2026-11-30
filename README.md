@@ -77,20 +77,21 @@ docker compose run --rm app pipenv run python main_003_parsedjsonl_to_anotherfor
 チャネルとユーザ絞り込み (Akane / Yuu / フィルタなし) の組ごとに、前回どこまで読んだかを `state/fetch_positions.json` に保存し、次回はその続きから取得できます。
 このファイルは Git で管理し、複数のマシンで共有します。
 
-- Web UI では Anki 形式を選び、「前回の続きから」にチェックを入れます。 CLI では 001 に `--since-saved` を付けます。付けなければ従来どおりの動作です。
+- Web UI の Anki 形式では、チェックの有無にかかわらず取得位置を確定できます。「前回の続きから」にチェックを入れると保存位置から、外すと開始日または全履歴から取得します。
+- CLI では 001 に `--since-saved` を付けると保存位置から取得します。開始日または全履歴から取得して位置も記録したい場合は、 `--run-id` を単独で指定します。
 - 保存するのは、ユーザ絞り込みで除外したメッセージも含めて「最後に読んだメッセージ ID」です。次回はその ID より後だけを読みます。
-- 保存済みの位置があるときに日付 (`--date-from`) を指定するとエラーになります。位置がまだない初回は、日付があればその日から、なければ全履歴から読みます。
+- 「前回の続きから」で保存済みの位置がある場合は、開始日を空欄にします。位置がまだない初回は、開始日があればその日から、なければ全履歴から読みます。
 - `--limit` の意味は従来どおり「読むメッセージ数 (絞り込み前)」です。上限で止まった場合も、次回は読んだところの続きから取得します。
 - 出力は実行ごとに `output/runs/<run ID>/` へ書き出すので、ほかの実行が上書きすることはありません。
 - 取得位置は、 Anki 形式の出力が完成し、取り込んだあとに「確定」したときだけ更新します。確定までは `output/runs/<run ID>/pending-position.json` に仮の位置として残ります。
 - 確定時には、その実行を始めたときの位置と現在の位置が同じか確認します。ほかの実行が先に確定していれば、エラーにして更新しません。
-- 1 件も読まなかった実行を確定しても、取得位置ファイルは書き換えません。
+- 保存済みの位置より先まで読まなかった実行では、取得位置ファイルは書き換えません。保存位置より後の開始日を指定して取得し確定した場合は、指定日より前の未取得分も次回の差分取得の範囲外になります。
 - 差分取得を始めるときに取得位置ファイルが無ければ、空のファイル (`{}`) を作成して初回として取得します。既存のファイルが壊れているときはエラーにします。
 
 ### いつもの流れ
 
 1. `git pull --ff-only` してから Web UI を起動します (上の How to start のコマンド)。
-2. 「前回の続きから」にチェックを入れて実行します。
+2. Anki 形式を選んで実行します。保存位置から取得する場合は「前回の続きから」にチェックを入れます。
 3. Web UI を開いたまま別のターミナルで `open output/runs` を実行し、対象のファイルを Anki に取り込みます。取り込む行がないときは次に進みます。
 4. Web UI の「Anki に取り込んだので取得位置を確定する」ボタンを押します。
 5. `state/fetch_positions.json` を手動で commit して push します。
@@ -102,6 +103,7 @@ docker compose run --rm app pipenv run python main_003_parsedjsonl_to_anotherfor
 ```bash
 # 001: run ID を省略すると自動で決まり、ログに出ます。
 docker compose run --rm -e DISCORD_BOT_TOKEN app pipenv run python main_001_discord_to_jsonl.py --discord-channel-id <チャネル ID> --discord-user-id <ユーザ ID> --since-saved
+# 開始日を指定して記録する場合は、 --since-saved の代わりに --date-from YYYY-MM-DD --run-id <新しい run ID> を指定します。
 # 002 / 003: 入出力を run ごとのディレクトリにします。
 docker compose run --rm app pipenv run python main_002_rawjsonl_to_parsedjsonl.py --input output/runs/<run ID>/main_001_discord_to_jsonl.jsonl --output runs/<run ID>/main_002_rawjsonl_to_parsedjsonl.jsonl
 docker compose run --rm app pipenv run python main_003_parsedjsonl_to_anotherformat.py --run-id <run ID>

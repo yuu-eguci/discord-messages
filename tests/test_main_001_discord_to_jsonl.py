@@ -17,7 +17,7 @@ from main_001_discord_to_jsonl import (
     export_and_prepare,
     export_messages,
     parse_args,
-    prepare_since_saved,
+    prepare_tracked_run,
 )
 
 
@@ -69,12 +69,13 @@ class ParseArgsTests(unittest.TestCase):
 
         self.assertIn("DISCORD_BOT_TOKEN", stderr.getvalue())
 
-    def test_since_saved_is_opt_in_and_run_id_requires_it(self) -> None:
+    def test_run_id_does_not_enable_since_saved(self) -> None:
         args = parse_args(["--discord-bot-token", "t", "--discord-channel-id", "1"])
         self.assertFalse(args.since_saved)
 
-        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
-            parse_args(["--discord-bot-token", "t", "--discord-channel-id", "1", "--run-id", "x"])
+        args = parse_args(["--discord-bot-token", "t", "--discord-channel-id", "1", "--run-id", "x"])
+        self.assertFalse(args.since_saved)
+        self.assertEqual(args.run_id, "x")
 
     def test_since_saved_rejects_an_output_outside_the_run_directory(self) -> None:
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
@@ -158,7 +159,7 @@ class SinceSavedTests(unittest.IsolatedAsyncioTestCase):
         args = parse_args(
             ["--discord-bot-token", "t", "--discord-channel-id", "1", "--discord-user-id", "2", "--since-saved", *extra]
         )
-        return prepare_since_saved(args, state_path=self.state_path, runs_dir=self.runs_dir)
+        return prepare_tracked_run(args, state_path=self.state_path, runs_dir=self.runs_dir)
 
     def test_initial_run_uses_optional_date_or_full_history(self) -> None:
         after, target = self._prepare("--run-id", "a")
@@ -184,6 +185,18 @@ class SinceSavedTests(unittest.IsolatedAsyncioTestCase):
         after, target = self._prepare("--run-id", "a")
 
         self.assertEqual(after.id, 30)
+        self.assertEqual(target.base, "30")
+
+    def test_tracked_run_can_use_a_manual_date_with_a_saved_position(self) -> None:
+        save_positions(self.state_path, {"1:2": "30"})
+        args = parse_args([
+            "--discord-bot-token", "t", "--discord-channel-id", "1", "--discord-user-id", "2",
+            "--run-id", "a", "--date-from", "2026-01-02",
+        ])
+
+        after, target = prepare_tracked_run(args, state_path=self.state_path, runs_dir=self.runs_dir)
+
+        self.assertEqual(after, datetime(2026, 1, 2, tzinfo=UTC))
         self.assertEqual(target.base, "30")
 
     def test_rejects_date_when_position_is_saved(self) -> None:

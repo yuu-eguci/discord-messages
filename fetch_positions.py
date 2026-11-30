@@ -107,8 +107,10 @@ def save_positions(state_path: Path, positions: dict[str, str]) -> None:
 
 def write_pending(run_dir: Path, *, key: str, base: str | None, scanned: int | None) -> None:
     """
-    001 が書き出しに成功したあと、仮の位置を書きます。 1 件も読まなかったときは scanned が None です。
+    001 が書き出しに成功したあと、仮の位置を書きます。保存済みの位置より先まで読まなければ更新しません。
     """
+    if base is not None and scanned is not None and scanned <= int(base):
+        scanned = None
     _write_json_atomically(
         run_dir / PENDING_NAME,
         {"key": key, "base": base, "scanned": None if scanned is None else str(scanned)},
@@ -171,7 +173,7 @@ def confirm_run(run_dir: Path, state_path: Path, lock_path: Path) -> str | None:
     """
     仮の位置を確定します。
     実行開始時の位置 (base) が現在の確定済みの位置と違えば、ほかの実行が先に確定したとみなして拒否します。
-    確定した位置を返します。 1 件も読まなかった実行では、取得位置ファイルを書き換えずに None を返します。
+    確定した位置を返します。位置が進まなければ、ファイルを書き換えずに None を返します。
     """
     with _locked(lock_path):
         pending = _load_pending(run_dir)

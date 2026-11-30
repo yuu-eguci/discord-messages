@@ -80,7 +80,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--run-id",
         default=None,
-        help="--since-saved の出力ディレクトリ名です。省略時は自動で決めます。",
+        help="取得位置を記録する実行のディレクトリ名です。--since-saved の場合は省略できます。",
     )
     return parser
 
@@ -96,10 +96,8 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         args.discord_bot_token = os.environ.get(BOT_TOKEN_ENV)
     if not args.discord_bot_token:
         parser.error(f"--discord-bot-token か環境変数 {BOT_TOKEN_ENV} が必要だよ。")
-    if args.run_id is not None and not args.since_saved:
-        parser.error("--run-id は --since-saved と一緒に指定してください。")
-    if args.since_saved and args.output != Path(_default_output()):
-        parser.error("--since-saved の取得結果は実行ごとのディレクトリに保存します。--output は省略してください。")
+    if (args.since_saved or args.run_id is not None) and args.output != Path(_default_output()):
+        parser.error("取得位置を記録する実行では --output を省略してください。")
     return args
 
 
@@ -144,22 +142,25 @@ async def export_messages(
     return last_scanned_id
 
 
-def prepare_since_saved(
+def prepare_tracked_run(
     args: argparse.Namespace,
     *,
     state_path: Path,
     runs_dir: Path,
 ) -> tuple[datetime | discord.Object | None, PendingTarget]:
     """
-    --since-saved の取得開始位置と、実行ごとの出力ディレクトリを決めます。 Discord に接続する前に呼びます。
-    確定済みの位置があればその ID より後を読みます。無ければ (初回) --date-from か全履歴から読みます。
+    取得位置を記録する実行の開始位置と出力先を決めます。
+    --since-saved が指定された場合は、確定済みの位置があればその ID より後を読みます。
     """
     run_id = fetch_positions.validate_run_id(fetch_positions.new_run_id() if args.run_id is None else args.run_id)
     key = fetch_positions.position_key(args.discord_channel_id, args.discord_user_id)
     base = fetch_positions.load_or_initialize_positions(state_path).get(key)
-    if base is not None and args.date_from is not None:
-        raise FetchPositionError(f"{key} は確定済みの取得位置があるので、 --date-from は指定できません。")
-    after = discord.Object(id=int(base)) if base is not None else _parse_date_from(args.date_from)
+    if args.since_saved and base is not None:
+        if args.date_from is not None:
+            raise FetchPositionError(f"{key} は確定済みの取得位置があるので、 --date-from は指定できません。")
+        after = discord.Object(id=int(base))
+    else:
+        after = _parse_date_from(args.date_from)
 
     run_dir = runs_dir / run_id
     try:
@@ -180,7 +181,7 @@ async def export_and_prepare(
     user_id: int | None,
 ) -> None:
     """
-    書き出しに成功したら、 --since-saved のときだけ仮の位置を残します。
+    書き出しに成功したら、取得位置を記録する実行だけ仮の位置を残します。
     """
     last_scanned_id = await export_messages(channel, output_path, limit=limit, after=after, user_id=user_id)
     if target is not None:
@@ -191,8 +192,8 @@ async def export_and_prepare(
 async def _run() -> None:
     args = parse_args()
     target = None
-    if args.since_saved:
-        after, target = prepare_since_saved(
+    if args.since_saved or args.run_id is not None:
+        after, target = prepare_tracked_run(
             args, state_path=fetch_positions.STATE_PATH, runs_dir=fetch_positions.RUNS_DIR
         )
         output_path = target.run_dir / args.output
