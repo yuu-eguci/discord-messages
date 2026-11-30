@@ -48,9 +48,29 @@
     #log:empty {
       display: none;
     }
-    #finish-button {
+    /* 実行後の操作は「ダウンロード → 確定 → 終了」の順に、上から並べます。 */
+    #result, #finish-button {
       margin-top: 1.5rem;
+    }
+    #download-link, #confirm-button, #finish-button {
+      display: block;
+      box-sizing: border-box;
       width: 100%;
+      margin-top: 0.75rem;
+      text-align: center;
+    }
+    #download-link {
+      padding: 0.5rem 1.5rem;
+      border: 1px solid currentColor;
+      border-radius: 4px;
+      color: inherit;
+      text-decoration: none;
+    }
+    #confirm-error {
+      color: #d33;
+    }
+    [hidden] {
+      display: none !important;
     }
   </style>
 </head>
@@ -80,6 +100,9 @@
       <option value="fancyhtml">fancyhtml</option>
     </select>
 
+    <label for="since-saved">前回の続きから</label>
+    <input id="since-saved" name="since_saved" type="checkbox">
+
     <label for="dry-run">dry run</label>
     <input id="dry-run" name="dry_run" type="checkbox">
 
@@ -90,7 +113,16 @@
 
   <pre id="log"></pre>
 
-  <button id="finish-button" type="button" hidden>output フォルダに入ってるよ！じゃあ良い一日を！</button>
+  <!-- Anki 形式の本実行が成功したときだけ表示します。どのボタンを出すかは done イベントの anki_rows と advances で決めます。 -->
+  <section id="result" hidden>
+    <p id="result-message"></p>
+    <a id="download-link" hidden>1. Anki 用ファイルをダウンロード</a>
+    <button id="confirm-button" type="button" hidden></button>
+    <p id="confirm-error" role="alert" hidden></p>
+  </section>
+
+  <!-- 押すとサーバーが止まり、起動コマンドの続きで output フォルダが開きます。 -->
+  <button id="finish-button" type="button" hidden>終了</button>
 
   <script>
     // フォームの初期値と選択肢を取得して埋めます。
@@ -116,9 +148,93 @@
     const runButton = form.querySelector("button[type=submit]");
     const logArea = document.getElementById("log");
     const finishButton = document.getElementById("finish-button");
+    const confirmButton = document.getElementById("confirm-button");
+    const sinceSavedCheckbox = document.getElementById("since-saved");
+    const resultSection = document.getElementById("result");
+    const resultMessage = document.getElementById("result-message");
+    const downloadLink = document.getElementById("download-link");
+    const confirmError = document.getElementById("confirm-error");
+    // 確定ボタンが対象にする実行です。確定すると取得位置が進み、まだ確定していないときだけ値が入ります。
+    let confirmRunId = null;
+
+    // 実行結果に合わせて、ダウンロードと確定のボタンを出し分けます。
+    function showResult(event) {
+      const hasRows = event.anki_rows > 0;
+      downloadLink.hidden = !hasRows;
+      if (hasRows) {
+        downloadLink.href = `/api/runs/${encodeURIComponent(event.run_id)}/anki`;
+        downloadLink.download = `discord-anki-${event.run_id}.txt`;
+      }
+      confirmRunId = event.advances ? event.run_id : null;
+      confirmButton.hidden = !event.advances;
+      confirmButton.textContent = hasRows
+        ? "2. Anki に取り込んだので取得位置を確定する"
+        : "取り込む行はないので、取得位置だけ進める";
+      if (hasRows && event.advances) {
+        resultMessage.textContent = `取り込む行: ${event.anki_rows} 件。ダウンロードして Anki に取り込んでから、確定してください。`;
+      } else if (hasRows) {
+        resultMessage.textContent = `取り込む行: ${event.anki_rows} 件。保存済みの位置より先を読んでいないので、取得位置は進みません。`;
+      } else if (event.advances) {
+        resultMessage.textContent = "取り込む行はありません。読んだところまで取得位置を進められます。";
+      } else {
+        resultMessage.textContent = "取り込む行も、進める取得位置もありません。";
+      }
+      confirmError.hidden = true;
+      resultSection.hidden = false;
+    }
+
+    function hideResult() {
+      resultSection.hidden = true;
+      downloadLink.hidden = true;
+      confirmButton.hidden = true;
+      confirmError.hidden = true;
+      confirmRunId = null;
+    }
+
+    // 確定ボタン。押すとその実行の取得位置を確定します。
+    confirmButton.addEventListener("click", async () => {
+      confirmButton.disabled = true;
+      runButton.disabled = true;
+      finishButton.disabled = true;
+      try {
+        const response = await fetch("/api/confirm", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ run_id: confirmRunId }),
+        });
+        const body = await response.json();
+        if (!response.ok) {
+          throw new Error(body.detail ?? `HTTP ${response.status}`);
+        }
+        resultMessage.textContent = body.position === null
+          ? "取得位置は変わりません。"
+          : `取得位置を ${body.position} に確定しました。 state/fetch_positions.json を commit / push してください。`;
+        confirmButton.hidden = true;
+        confirmError.hidden = true;
+        confirmRunId = null;
+      } catch (error) {
+        // ダウンロードのリンクは残し、ボタンの横に理由を出して再試行できるようにします。
+        confirmError.textContent = `確定できませんでした: ${error.message}`;
+        confirmError.hidden = false;
+      } finally {
+        confirmButton.disabled = false;
+        runButton.disabled = false;
+        finishButton.disabled = false;
+      }
+    });
 
     // 完了ボタン。押すとサーバーを止めて、お別れ画面に切り替えます。
+    // 進められる取得位置が未確定のまま画面から消える操作の前に、確認します。
+    function canLeavePending(action) {
+      return confirmRunId === null || window.confirm(
+        `取得位置をまだ確定していません。このまま${action}か？ (あとで main_004_confirm_fetch_position.py で確定できます)`
+      );
+    }
+
     finishButton.addEventListener("click", async () => {
+      if (!canLeavePending("終了します")) {
+        return;
+      }
       // サーバーが返事の直後に終了するので、万一 fetch が失敗しても気にしません。
       await fetch("/api/shutdown", { method: "POST" }).catch(() => {});
       document.body.innerHTML = `
@@ -152,6 +268,10 @@
         appendLog(`✓ ${event.script} が終わったよ`);
       } else if (event.type === "done") {
         appendLog("🎉 全部終わったよ！");
+        if (event.run_id) {
+          appendLog(`出力: output/runs/${event.run_id}/`);
+          showResult(event);
+        }
         source.close();
         finishRun();
         finishButton.hidden = false;
@@ -164,6 +284,9 @@
 
     form.addEventListener("submit", async (event) => {
       event.preventDefault();
+      if (!canLeavePending("次の実行を始めます")) {
+        return;
+      }
 
       // フォームの値を JSON に詰め替えます。空文字は「指定なし」なので null にします。
       const payload = {};
@@ -171,10 +294,12 @@
         payload[key] = value === "" ? null : value;
       }
       payload.dry_run = dryRunCheckbox.checked;
+      payload.since_saved = sinceSavedCheckbox.checked;
 
       runButton.disabled = true;
       logArea.textContent = "";
       finishButton.hidden = true;
+      hideResult();
 
       const response = await fetch("/api/run", {
         method: "POST",

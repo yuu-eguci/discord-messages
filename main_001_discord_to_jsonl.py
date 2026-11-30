@@ -10,6 +10,9 @@ from typing import Any
 
 import discord
 
+import fetch_positions
+from fetch_positions import FetchPositionError, PendingTarget
+
 logger = logging.getLogger(__name__)
 BOT_TOKEN_ENV = "DISCORD_BOT_TOKEN"
 
@@ -66,6 +69,19 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         help="Message fetch limit.",
     )
+    parser.add_argument(
+        "--since-saved",
+        action="store_true",
+        help=(
+            f"{fetch_positions.STATE_PATH} に確定済みの位置の続きから取得します。"
+            f" 出力は {fetch_positions.RUNS_DIR}/<run ID>/ に書き、仮の位置も残します。"
+        ),
+    )
+    parser.add_argument(
+        "--run-id",
+        default=None,
+        help="取得位置を記録する実行のディレクトリ名です。--since-saved の場合は省略できます。",
+    )
     return parser
 
 
@@ -80,6 +96,8 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         args.discord_bot_token = os.environ.get(BOT_TOKEN_ENV)
     if not args.discord_bot_token:
         parser.error(f"--discord-bot-token か環境変数 {BOT_TOKEN_ENV} が必要だよ。")
+    if (args.since_saved or args.run_id is not None) and args.output != Path(_default_output()):
+        parser.error("取得位置を記録する実行では --output を省略してください。")
     return args
 
 
@@ -99,16 +117,19 @@ async def export_messages(
     output_path: Path,
     *,
     limit: int | None,
-    after: datetime | None,
+    after: datetime | discord.Object | None,
     user_id: int | None,
-) -> None:
+) -> int | None:
     """
     channel の履歴を古い順に JSONL へ書き出します。 user_id があればそのユーザのメッセージだけにします。
+    最後に読んだメッセージの ID を返します。絞り込みで除外したメッセージも含みます。 1 件も読まなければ None です。
     NOTE: Discord クライアントから切り離しているのは、偽の channel でテストできるようにするため。
     """
+    last_scanned_id = None
     # Message の中身: https://discordpy.readthedocs.io/en/stable/api.html#discord.Message
     with output_path.open("w", encoding="utf-8") as output_file:
         async for message in channel.history(limit=limit, after=after, oldest_first=True):
+            last_scanned_id = message.id
             if user_id is not None and message.author.id != user_id:
                 continue
             record = {
@@ -118,12 +139,67 @@ async def export_messages(
                 "content": message.content,
             }
             output_file.write(json.dumps(record, ensure_ascii=False) + "\n")
+    return last_scanned_id
+
+
+def prepare_tracked_run(
+    args: argparse.Namespace,
+    *,
+    state_path: Path,
+    runs_dir: Path,
+) -> tuple[datetime | discord.Object | None, PendingTarget]:
+    """
+    取得位置を記録する実行の開始位置と出力先を決めます。
+    --since-saved が指定された場合は、確定済みの位置があればその ID より後を読みます。
+    """
+    run_id = fetch_positions.validate_run_id(fetch_positions.new_run_id() if args.run_id is None else args.run_id)
+    key = fetch_positions.position_key(args.discord_channel_id, args.discord_user_id)
+    base = fetch_positions.load_or_initialize_positions(state_path).get(key)
+    if args.since_saved and base is not None:
+        if args.date_from is not None:
+            raise FetchPositionError(f"{key} は確定済みの取得位置があるので、 --date-from は指定できません。")
+        after = discord.Object(id=int(base))
+    else:
+        after = _parse_date_from(args.date_from)
+
+    run_dir = runs_dir / run_id
+    try:
+        # 既存の実行の出力や仮の位置を上書きしないように、既にあればエラーにします。
+        run_dir.mkdir(parents=True)
+    except FileExistsError as error:
+        raise FetchPositionError(f"この run ID の出力ディレクトリは既にあります: {run_dir}") from error
+    return after, PendingTarget(run_dir=run_dir, key=key, base=base)
+
+
+async def export_and_prepare(
+    channel: Any,
+    output_path: Path,
+    target: PendingTarget | None,
+    *,
+    limit: int | None,
+    after: datetime | discord.Object | None,
+    user_id: int | None,
+) -> None:
+    """
+    書き出しに成功したら、取得位置を記録する実行だけ仮の位置を残します。
+    """
+    last_scanned_id = await export_messages(channel, output_path, limit=limit, after=after, user_id=user_id)
+    if target is not None:
+        fetch_positions.write_pending(target.run_dir, key=target.key, base=target.base, scanned=last_scanned_id)
+        logger.info("run ID: %s (Anki に取り込んだあとで確定してください)", target.run_dir.name)
 
 
 async def _run() -> None:
     args = parse_args()
-    after = _parse_date_from(args.date_from)
-    output_path = Path("output") / args.output
+    target = None
+    if args.since_saved or args.run_id is not None:
+        after, target = prepare_tracked_run(
+            args, state_path=fetch_positions.STATE_PATH, runs_dir=fetch_positions.RUNS_DIR
+        )
+        output_path = target.run_dir / args.output
+    else:
+        after = _parse_date_from(args.date_from)
+        output_path = Path("output") / args.output
     output_path.parent.mkdir(parents=True, exist_ok=True)
 
     client = discord.Client(intents=build_intents())
@@ -133,9 +209,10 @@ async def _run() -> None:
         if not hasattr(channel, "history"):
             raise TypeError("指定された channel はメッセージ履歴を取得できない。")
 
-        await export_messages(
+        await export_and_prepare(
             channel,
             output_path,
+            target,
             limit=args.limit,
             after=after,
             user_id=args.discord_user_id,
@@ -146,7 +223,11 @@ async def _run() -> None:
 
 def main() -> int:
     logging.basicConfig(level=logging.INFO)
-    asyncio.run(_run())
+    try:
+        asyncio.run(_run())
+    except FetchPositionError as error:
+        logger.error("%s", error)
+        return 1
     return 0
 
 

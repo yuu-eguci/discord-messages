@@ -146,3 +146,9 @@ my-images/*
 
 # output の成果物を無視するための *.html の網から、 web UI のフロントだけ救出します。
 !main_101_web_ui.html
+
+# 取得位置 (state/fetch_positions.json) は Git で共有しますが、ロックと書き込み途中の一時ファイルは共有しません。
+/state/*.lock
+/state/*.tmp
+# 「前回の続きから」の実行ごとの出力と仮の位置です。
+/output/runs/
