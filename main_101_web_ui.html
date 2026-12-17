@@ -27,6 +27,21 @@
     input, select {
       padding: 0.4rem;
     }
+    .date-controls, .date-controls label {
+      display: flex;
+      align-items: center;
+      gap: 0.5rem;
+    }
+    .date-controls {
+      flex-wrap: wrap;
+    }
+    #position-status {
+      margin: 0.25rem 0 0;
+      font-size: 0.85rem;
+    }
+    #position-status:empty {
+      margin: 0;
+    }
     .actions {
       grid-column: 2;
     }
@@ -89,7 +104,16 @@
     </select>
 
     <label for="date-from">date from</label>
-    <input id="date-from" name="date_from" type="date">
+    <div>
+      <div class="date-controls">
+        <input id="date-from" name="date_from" type="date" aria-describedby="position-status">
+        <label>
+          <input id="since-saved" name="since_saved" type="checkbox" aria-describedby="position-status">
+          前回の続きから
+        </label>
+      </div>
+      <p id="position-status" role="status"></p>
+    </div>
 
     <label for="limit">limit</label>
     <input id="limit" name="limit" type="number" min="1" placeholder="(無制限)">
@@ -99,9 +123,6 @@
       <option value="anki" selected>anki</option>
       <option value="fancyhtml">fancyhtml</option>
     </select>
-
-    <label for="since-saved">前回の続きから</label>
-    <input id="since-saved" name="since_saved" type="checkbox">
 
     <label for="dry-run">dry run</label>
     <input id="dry-run" name="dry_run" type="checkbox">
@@ -142,20 +163,84 @@
         userSelect.appendChild(option);
       }
     }
-    applyDefaults();
-
     const form = document.getElementById("run-form");
     const runButton = form.querySelector("button[type=submit]");
     const logArea = document.getElementById("log");
     const finishButton = document.getElementById("finish-button");
     const confirmButton = document.getElementById("confirm-button");
     const sinceSavedCheckbox = document.getElementById("since-saved");
+    const dateFromInput = document.getElementById("date-from");
+    const channelInput = document.getElementById("discord-channel-id");
+    const userSelect = document.getElementById("discord-user-id");
+    const positionStatus = document.getElementById("position-status");
     const resultSection = document.getElementById("result");
     const resultMessage = document.getElementById("result-message");
     const downloadLink = document.getElementById("download-link");
     const confirmError = document.getElementById("confirm-error");
     // 確定ボタンが対象にする実行です。確定すると取得位置が進み、まだ確定していないときだけ値が入ります。
     let confirmRunId = null;
+    let manualDateFrom = dateFromInput.value;
+    let positionRequest = null;
+
+    async function updateResumeDate() {
+      positionRequest?.abort();
+      positionRequest = null;
+      if (!dateFromInput.disabled) {
+        manualDateFrom = dateFromInput.value;
+      }
+      dateFromInput.value = manualDateFrom;
+      dateFromInput.disabled = false;
+      positionStatus.textContent = "";
+      sinceSavedCheckbox.setCustomValidity("");
+
+      const channelId = channelInput.value.trim();
+      if (!sinceSavedCheckbox.checked || !/^\d+$/.test(channelId)) {
+        return;
+      }
+
+      const controller = new AbortController();
+      positionRequest = controller;
+      dateFromInput.value = "";
+      dateFromInput.disabled = true;
+      positionStatus.textContent = "保存済みの取得位置を確認しています。";
+      const query = new URLSearchParams({ channel_id: channelId });
+      if (userSelect.value) {
+        query.set("user_id", userSelect.value);
+      }
+
+      try {
+        const response = await fetch(`/api/fetch-position?${query}`, { signal: controller.signal });
+        if (!response.ok) {
+          throw new Error(`HTTP ${response.status}`);
+        }
+        const { date } = await response.json();
+        if (positionRequest !== controller) {
+          return;
+        }
+
+        // 保存位置で再開するときは、表示用の日付を送信せず、サーバーがメッセージ ID を使います。
+        dateFromInput.value = date ?? manualDateFrom;
+        dateFromInput.disabled = date !== null;
+        positionStatus.textContent = date === null ? "保存済みの取得位置はありません。" : "保存済みの取得位置 (UTC)";
+      } catch {
+        if (positionRequest === controller) {
+          const message = "保存済みの取得位置を確認できませんでした。";
+          dateFromInput.value = manualDateFrom;
+          dateFromInput.disabled = false;
+          positionStatus.textContent = message;
+          sinceSavedCheckbox.setCustomValidity(message);
+        }
+      } finally {
+        if (positionRequest === controller) {
+          positionRequest = null;
+        }
+      }
+    }
+
+    sinceSavedCheckbox.addEventListener("change", updateResumeDate);
+    channelInput.addEventListener("input", updateResumeDate);
+    userSelect.addEventListener("change", updateResumeDate);
+    applyDefaults().then(updateResumeDate);
 
     // 実行結果に合わせて、ダウンロードと確定のボタンを出し分けます。
     function showResult(event) {
@@ -212,6 +297,7 @@
         confirmButton.hidden = true;
         confirmError.hidden = true;
         confirmRunId = null;
+        updateResumeDate();
       } catch (error) {
         // ダウンロードのリンクは残し、ボタンの横に理由を出して再試行できるようにします。
         confirmError.textContent = `確定できませんでした: ${error.message}`;
@@ -284,6 +370,9 @@
 
     form.addEventListener("submit", async (event) => {
       event.preventDefault();
+      if (positionRequest !== null) {
+        return;
+      }
       if (!canLeavePending("次の実行を始めます")) {
         return;
       }

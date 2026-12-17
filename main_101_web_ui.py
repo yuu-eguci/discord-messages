@@ -10,6 +10,7 @@ from typing import Literal, Self
 from urllib.parse import urlsplit
 
 import uvicorn
+from discord.utils import snowflake_time
 
 # NOTE: pipenv は自動で .env を読むので、機能的には dotenv は不要。
 #       ただし pipenv が .env を読むタイミングはプロセスを起動したとき。
@@ -80,6 +81,19 @@ async def defaults() -> dict[str, object]:
         "discord_channel_id": env.get("WEB_DEFAULT_DISCORD_CHANNEL_ID") or "",
         "discord_user_id_choices": _parse_user_id_choices(env.get("WEB_DISCORD_USER_ID_CHOICES_CSV") or ""),
     }
+
+
+@app.get("/api/fetch-position")
+async def get_fetch_position(channel_id: int, response: Response, user_id: int | None = None) -> dict[str, str | None]:
+    """選択したチャネルとユーザの確定済みの取得位置を UTC の日付で返します。"""
+    key = fetch_positions.position_key(channel_id, user_id)
+    try:
+        position = fetch_positions.load_positions(fetch_positions.STATE_PATH, missing_ok=True).get(key)
+        date = snowflake_time(int(position)).date().isoformat() if position is not None else None
+    except (FetchPositionError, OverflowError, ValueError) as error:
+        raise HTTPException(status_code=500, detail="保存済みの取得位置を読み取れませんでした。") from error
+    response.headers["Cache-Control"] = "no-store"
+    return {"date": date}
 
 
 def _parse_user_id_choices(raw: str) -> list[dict[str, str]]:
