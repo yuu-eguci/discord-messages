@@ -82,13 +82,15 @@ def _is_id(value: object) -> bool:
     return isinstance(value, str) and _ID_PATTERN.fullmatch(value) is not None
 
 
-def load_positions(state_path: Path) -> dict[str, str]:
+def load_positions(state_path: Path, *, missing_ok: bool = False) -> dict[str, str]:
     """
-    確定済みの位置を読みます。ファイルが無い・壊れているときは、空とみなさずにエラーにします。
+    確定済みの位置を読みます。missing_ok の場合に限り、ファイルが無ければ空を返します。
     """
     try:
         positions = json.loads(state_path.read_text(encoding="utf-8"))
     except (OSError, ValueError) as error:
+        if missing_ok and isinstance(error, FileNotFoundError):
+            return {}
         raise FetchPositionError(f"取得位置ファイルを読めません: {state_path}: {error}") from error
     if not isinstance(positions, dict) or not all(
         _KEY_PATTERN.fullmatch(key) and _is_id(value) for key, value in positions.items()

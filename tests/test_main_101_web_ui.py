@@ -3,13 +3,45 @@ import contextlib
 import sys
 import tempfile
 import unittest
+from datetime import UTC, datetime
 from pathlib import Path
 from unittest import mock
 
+from discord.utils import time_snowflake
 from fastapi.testclient import TestClient
 
 import main_101_web_ui
 from fetch_positions import FetchPositionError
+
+
+class FetchPositionEndpointTests(unittest.TestCase):
+    def test_returns_the_utc_date_for_the_selected_channel_and_user(self) -> None:
+        client = TestClient(main_101_web_ui.app, base_url="http://localhost:8000")
+        with tempfile.TemporaryDirectory() as directory:
+            state = Path(directory) / "fetch_positions.json"
+            with mock.patch.object(main_101_web_ui.fetch_positions, "STATE_PATH", state):
+                self.assertEqual(client.get("/api/fetch-position?channel_id=1").json(), {"date": None})
+                self.assertFalse(state.exists())
+
+                all_position = time_snowflake(datetime(2026, 1, 1, 23, 30, tzinfo=UTC))
+                user_position = time_snowflake(datetime(2026, 1, 2, tzinfo=UTC))
+                main_101_web_ui.fetch_positions.save_positions(
+                    state, {"1:all": str(all_position), "1:2": str(user_position)}
+                )
+
+                for query, date in (
+                    ("channel_id=1", "2026-01-01"),
+                    ("channel_id=1&user_id=2", "2026-01-02"),
+                    ("channel_id=2", None),
+                    ("channel_id=1&user_id=3", None),
+                ):
+                    with self.subTest(query=query):
+                        response = client.get(f"/api/fetch-position?{query}")
+                        self.assertEqual(response.status_code, 200)
+                        self.assertEqual(response.json(), {"date": date})
+
+                state.write_text("broken", encoding="utf-8")
+                self.assertEqual(client.get("/api/fetch-position?channel_id=1").status_code, 500)
 
 
 class TrustedHostTests(unittest.TestCase):
